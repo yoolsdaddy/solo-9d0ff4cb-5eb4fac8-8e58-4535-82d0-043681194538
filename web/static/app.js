@@ -176,6 +176,12 @@
     } catch (e) {
       showError(e.message);
       if (e.data && e.data.session) renderSession(e.data.session);
+      // A retired session can never be driven from this tab again: stop
+      // polling the dead id and flag the experiment as ended.
+      if (e.message && /已结束|not found/.test(e.message)) {
+        stopPolling();
+        badge("原实验已结束", "danger");
+      }
     } finally {
       setBusy(false);
     }
@@ -187,7 +193,14 @@
       const data = await api("GET", `/api/sessions/${sessionId}`);
       renderSession(data.session);
     } catch (e) {
-      /* transient; keep last view */
+      // The experiment this tab was driving has been replaced or deleted:
+      // stop polling this dead id and show the server's reason instead of
+      // silently keeping a stale view.  Other errors are transient.
+      if (e.message && /已结束|not found/.test(e.message)) {
+        stopPolling();
+        showError(e.message);
+        badge("原实验已结束", "danger");
+      }
     }
   }
 

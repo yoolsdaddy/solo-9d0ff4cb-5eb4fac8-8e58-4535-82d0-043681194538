@@ -123,6 +123,16 @@ class HelperError(RuntimeError):
     pass
 
 
+class SessionEndedError(RuntimeError):
+    """Raised when a request targets a session that has been retired.
+
+    A new experiment replaces the previous one; any request (button click or
+    in-flight call) still carrying the old id must be refused with a clear
+    "the original experiment has ended" message instead of touching
+    processes or pipes that belong to the dead session.
+    """
+
+
 class PipeSession:
     """One inspection session; owns the helper, pipe, reader thread."""
 
@@ -141,6 +151,12 @@ class PipeSession:
         # Serializes step execution only.  Steps must not take self.lock for
         # their whole duration, or the reader could never publish EOF.
         self.step_lock = threading.Lock()
+        # Serializes every state-changing request against teardown.  A step
+        # and close()/new-experiment can never run concurrently: a stale
+        # request from an old tab either finishes before teardown starts or
+        # observes the closed flag and is refused outright.
+        self.lifecycle = threading.Lock()
+        self.closed = False
         self.created = time.time()
         self.tmpdir = tempfile.mkdtemp(prefix="pipe-inspect-")
         self.handoff_sock = os.path.join(self.tmpdir, "handoff.sock")
@@ -282,11 +298,19 @@ class PipeSession:
             self.writer_exit = self.writer.wait()
             raise RuntimeError("report_writer did not exit in time")
         finally:
+            # Drain and close the stderr pipe ourselves: Popen with
+            # stderr=PIPE creates a pipe whose read end would otherwise stay
+            # open in this process forever and leak into later sessions.
             try:
                 err = self.writer.stderr.read() if self.writer.stderr else b""
             except OSError:
                 err = b""
             self.writer_log = err.decode("utf-8", "replace")[-2000:]
+            if self.writer.stderr is not None:
+                try:
+                    self.writer.stderr.close()
+                except OSError:
+                    pass
         if self.writer_exit != 0:
             raise RuntimeError(
                 f"report_writer exited {self.writer_exit}: {self.writer_log}"
@@ -316,15 +340,40 @@ class PipeSession:
             self.reader_done.set()
 
     # ---------------------------------------------------------------- steps
+    def _require_open(self):
+        if self.closed:
+            raise SessionEndedError("原实验已结束，请求已被拒绝（新实验已就绪）")
+
     def step(self, name):
-        with self.step_lock:
-            if name == "release":
-                return self._step_release()
-            if name == "claim":
-                return self._step_claim()
-            if name == "close":
-                return self._step_close()
-            raise HelperError(f"unknown step {name}")
+        # Hold the lifecycle lock for the whole step so teardown (new
+        # experiment / delete) can neither free the pipe under us nor leave a
+        # report_writer launched by a stale request running after the session
+        # has been retired.
+        with self.lifecycle:
+            self._require_open()
+            with self.step_lock:
+                if name == "release":
+                    return self._step_release()
+                if name == "claim":
+                    return self._step_claim()
+                if name == "close":
+                    return self._step_close()
+                raise HelperError(f"unknown step {name}")
+
+    def run_all(self, delay=0.15):
+        with self.lifecycle:
+            self._require_open()
+            for name, _ in self.STEPS:
+                with self.step_lock:
+                    if name == "release":
+                        self._step_release()
+                    elif name == "claim":
+                        self._step_claim()
+                    else:
+                        self._step_close()
+                if delay:
+                    time.sleep(delay)
+            return self.state()
 
     def _require(self, condition, message):
         if not condition:
@@ -398,13 +447,6 @@ class PipeSession:
         self._record("close")
         return self.last_snapshot
 
-    def run_all(self, delay=0.15):
-        for name, _ in self.STEPS:
-            self.step(name)
-            if delay:
-                time.sleep(delay)
-        return self.state()
-
     # ------------------------------------------------------------- measure
     def measure(self):
         with self.lock:
@@ -416,10 +458,15 @@ class PipeSession:
             write_ends, read_ends = scan_pipe_holders(self.pipe_inode)
 
         peek = None
-        try:
-            peek = self.helper_command("PEEK", timeout=1.0)
-        except HelperError as exc:
-            peek = {"error": str(exc)}
+        if self.closed:
+            # The helper and its sockets are gone after teardown; report the
+            # queue as empty instead of probing a removed control socket.
+            peek = {"queued": False, "error": "session closed"}
+        else:
+            try:
+                peek = self.helper_command("PEEK", timeout=1.0)
+            except HelperError as exc:
+                peek = {"error": str(exc)}
 
         writer_alive = bool(self.writer and self.writer.poll() is None)
         queued = bool(peek and peek.get("queued"))
@@ -501,72 +548,172 @@ class PipeSession:
 
     # ------------------------------------------------------------- cleanup
     def close(self):
-        with self.lock:
-            self.reader_stop = True
-        if self.writer and self.writer.poll() is None:
-            self.writer.terminate()
+        """Tear everything down and verify the old pipe is fully released.
+
+        Idempotent and serialized with step/run through ``self.lifecycle``:
+        once ``closed`` is set, no late request can start another
+        report_writer or open another pipe on this session.  Before
+        returning, every child is reaped and both ends of the old pipe --
+        including a write end still queued ("in flight") on the hand-off
+        socket -- are verified gone from /proc.
+        """
+        with self.lifecycle:
+            if self.closed:
+                return
+            self.closed = True
+            inode = self.pipe_inode
+
+            with self.lock:
+                self.reader_stop = True
+
+            # 1. Stop and reap the sample process so it can never touch the
+            #    pipe again (and never becomes a zombie).
+            if self.writer is not None:
+                if self.writer.poll() is None:
+                    self.writer.terminate()
+                    try:
+                        self.writer.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.writer.kill()
+                        self.writer.wait()
+                if self.writer.poll() is None:
+                    self.writer.wait()
+                self.writer_exit = self.writer.returncode
+                if self.writer.stderr is not None:
+                    try:
+                        self.writer.stderr.close()
+                    except OSError:
+                        pass
+
+            # 2. Ask the helper to drain any held write end and exit.
+            #    Closing its hand-off socket also drops every descriptor
+            #    still queued in the receive queue -- the "in flight" write
+            #    end is released at this point.
+            if self.helper is not None:
+                if self.helper.poll() is None:
+                    try:
+                        self.helper_command("QUIT", timeout=1.0)
+                    except HelperError:
+                        pass
+                    try:
+                        self.helper.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        self.helper.kill()
+                        self.helper.wait()
+                if self.helper.poll() is None:
+                    self.helper.wait()
+
+            # 3. Release this service's own read end and stop the reader.
+            if self.read_fd is not None:
+                try:
+                    os.close(self.read_fd)
+                except OSError:
+                    pass
+                self.read_fd = None
+            if self.reader_thread:
+                self.reader_thread.join(timeout=0.5)
+
+            # 4. Measured guarantee: no process (this service included) may
+            #    hold either end of the old pipe when teardown returns.
+            if inode is not None:
+                for _ in range(100):
+                    write_ends, read_ends = scan_pipe_holders(inode)
+                    if not write_ends and not read_ends:
+                        break
+                    time.sleep(0.02)
+                else:
+                    log(
+                        f"session {self.id}: pipe:[{inode}] still has holders "
+                        f"after teardown (w={write_ends}, r={read_ends})"
+                    )
+
             try:
-                self.writer.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.writer.kill()
-        if self.helper and self.helper.poll() is None:
-            try:
-                self.helper_command("QUIT", timeout=1.0)
-            except HelperError:
+                self.helper_log.close()
+            except (AttributeError, OSError):
                 pass
             try:
-                self.helper.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.helper.kill()
-                self.helper.wait()
-        if self.read_fd is not None:
-            try:
-                os.close(self.read_fd)
-            except OSError:
+                self.helper.stdout.close()
+            except (AttributeError, OSError):
                 pass
-            self.read_fd = None
-        if self.reader_thread:
-            self.reader_thread.join(timeout=0.5)
-        try:
-            self.helper_log.close()
-        except (AttributeError, OSError):
-            pass
-        try:
-            self.helper.stdout.close()
-        except (AttributeError, OSError):
-            pass
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
-        self.helper_alive = False
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+            self.helper_alive = False
 
 
 class Manager:
+    # Keep only the most recent retired ids: enough for every request still
+    # in flight from an old browser tab when a new experiment is created.
+    TOMBSTONE_LIMIT = 16
+
     def __init__(self):
         self.lock = threading.Lock()
         self.current = None
         self.counter = 0
+        # id -> "ended" message for sessions replaced/deleted recently.
+        self.tombstones = {}
+
+    def _retire(self, sess, message):
+        sess.close()
+        self.tombstones[sess.id] = message
+        stale = len(self.tombstones) - self.TOMBSTONE_LIMIT
+        if stale > 0:
+            for old_id in list(self.tombstones)[:stale]:
+                self.tombstones.pop(old_id, None)
 
     def create(self):
         with self.lock:
             if self.current:
-                self.current.close()
-            self.counter += 1
-            sid = f"s{self.counter}-{int(time.time())}"
-            self.current = PipeSession(sid)
-            log(f"session {sid} created (helper pid {self.current.helper_pid})")
+                old_id = self.current.id
+                # Fully tears the old experiment down (and verifies every
+                # pipe end is released) before the new one is constructed,
+                # so a successful response always means cleanup is finished.
+                self._retire(
+                    self.current,
+                    f"原实验 {old_id} 已结束（已被新实验取代），旧请求已被拒绝",
+                )
+                self.current = None
+            try:
+                self.counter += 1
+                sid = f"s{self.counter}-{int(time.time())}"
+                new_session = PipeSession(sid)
+            except Exception:
+                # Do not leave a half-built session as "current".
+                self.current = None
+                raise
+            self.current = new_session
+            log(f"session {sid} created (helper pid {new_session.helper_pid})")
             return self.current
 
-    def get(self, sid):
+    def lookup(self, sid):
+        """Resolve a request's session id.
+
+        Returns ``(session, None)`` for the live session,
+        ``(None, message)`` when the id belonged to an ended session (the
+        caller answers with a clear "experiment ended" error), or
+        ``(None, None)`` when the id is unknown.
+        """
         with self.lock:
             cur = self.current
-        if cur is None or (sid and cur.id != sid):
-            return None
-        return cur
+            if cur is not None and (not sid or cur.id == sid):
+                return cur, None
+            if sid and sid in self.tombstones:
+                return None, self.tombstones[sid]
+            return None, None
+
+    def get(self, sid):
+        sess, _ = self.lookup(sid)
+        return sess
 
     def delete(self, sid):
         with self.lock:
             if self.current and self.current.id == sid:
-                self.current.close()
+                self._retire(
+                    self.current,
+                    f"原实验 {sid} 已结束（实验已删除），旧请求已被拒绝",
+                )
                 self.current = None
+                return True
+            # Deleting an already-ended session is idempotent.
+            if sid and sid in self.tombstones:
                 return True
         return False
 
@@ -575,6 +722,7 @@ class Manager:
             if self.current:
                 self.current.close()
                 self.current = None
+            self.tombstones.clear()
 
 
 MANAGER = Manager()
@@ -632,12 +780,21 @@ class Handler(BaseHTTPRequestHandler):
     def _path(self):
         return urlparse(self.path).path
 
-    def _session_or_404(self, sid):
-        sess = MANAGER.get(sid)
-        if sess is None:
+    def _resolve_session(self, sid, ended_status=HTTPStatus.NOT_FOUND):
+        """Return the live session, or answer an error and return None.
+
+        An id that belonged to a retired experiment gets the explicit
+        "experiment ended" message (409 for mutating requests, 404 for
+        reads) so stale tabs never silently fall through to "not found".
+        """
+        sess, ended = MANAGER.lookup(sid)
+        if sess is not None:
+            return sess
+        if ended is not None:
+            self._send_json({"error": ended}, ended_status)
+        else:
             self._send_json({"error": "session not found"}, HTTPStatus.NOT_FOUND)
-            return None
-        return sess
+        return None
 
     def do_GET(self):
         path = self._path()
@@ -661,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             m = re.match(r"^/api/sessions/([^/]+)$", path)
             if m:
-                sess = self._session_or_404(m.group(1))
+                sess = self._resolve_session(m.group(1))
                 if sess:
                     self._send_json({"session": sess.state()})
                 return
@@ -686,7 +843,9 @@ class Handler(BaseHTTPRequestHandler):
         if not m:
             self._send_json({"error": "not found"}, HTTPStatus.NOT_FOUND)
             return
-        sess = self._session_or_404(m.group(1))
+        sess = self._resolve_session(
+            m.group(1), ended_status=HTTPStatus.CONFLICT
+        )
         if sess is None:
             return
         try:
@@ -695,6 +854,11 @@ class Handler(BaseHTTPRequestHandler):
                 sess.run_all(delay=delay)
             else:
                 sess.step(m.group(3))
+        except SessionEndedError as exc:
+            # The session was retired while this request was queued.  No
+            # process was started and no pipe was opened on its behalf.
+            self._send_json({"error": str(exc)}, HTTPStatus.CONFLICT)
+            return
         except Exception as exc:  # noqa: BLE001
             log(traceback.format_exc())
             self._send_json(

@@ -21,6 +21,7 @@ run: all
 
 test: all
 	python3 ../tests/test_api.py
+	python3 ../tests/test_lifecycle.py
 
 docker:
 	docker compose up --build
