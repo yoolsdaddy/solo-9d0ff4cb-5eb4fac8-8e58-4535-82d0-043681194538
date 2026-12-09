@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>管道写端交接排查</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>管道写端交接排查</h1>
+  <p class="sub">光谱仪导出程序写一行 <code>B07 OK</code> 后，把报告管道的写端经 Unix 域套接字交给辅助进程；入库端始终在等管道结束。逐步放行，观察每一步的实测状态。</p>
+</header>
+
+<main>
+  <section class="controls card">
+    <div class="buttons">
+      <button id="btn-new" class="primary">新建实验</button>
+      <button id="btn-release">① 放行并交出写端</button>
+      <button id="btn-claim">② 辅助进程领取</button>
+      <button id="btn-close">③ 关闭持有的写端</button>
+      <span class="sep"></span>
+      <button id="btn-run">一次跑完并回看</button>
+      <button id="btn-reset" class="ghost">重置</button>
+    </div>
+    <div class="statusline">
+      <span id="session-id" class="mono muted">未开始</span>
+      <span id="overall" class="badge idle">就绪</span>
+      <span id="error" class="error" hidden></span>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card ingress">
+      <div class="cardhead">
+        <h2>入库端实际读到的正文</h2>
+        <span id="ingress-badge" class="badge idle">等待</span>
+      </div>
+      <pre id="ingress-body" class="body mono">（尚未读取）</pre>
+      <div class="meta">
+        <span>字节数：<b id="ingress-bytes">0</b></span>
+        <span>收齐整行：<b id="ingress-line">否</b></span>
+        <span>读到 EOF：<b id="ingress-eof">否</b></span>
+      </div>
+      <p id="ingress-note" class="note">收齐正文后仍显示“等待”，只有读到 EOF 才会显示“完成”。</p>
+    </div>
+
+    <div class="card state">
+      <div class="cardhead"><h2>写端归属</h2></div>
+      <dl>
+        <dt>管道 inode</dt><dd id="pipe-inode" class="mono">—</dd>
+        <dt>发送方进程</dt><dd id="writer" class="mono">—</dd>
+        <dt>辅助进程</dt><dd id="helper" class="mono">—</dd>
+        <dt>套接字中在途</dt><dd id="queued" class="mono">—</dd>
+      </dl>
+      <div class="holders">
+        <h3>实际持有写端的进程·描述符 <span class="hint">（只读端不计）</span></h3>
+        <table id="holders-table">
+          <thead><tr><th>PID</th><th>描述符</th><th>进程名</th><th>打开方式</th></tr></thead>
+          <tbody><tr class="empty"><td colspan="4">尚无</td></tr></tbody>
+        </table>
+      </div>
+      <div class="readers">
+        <h3>被排除的只读端</h3>
+        <ul id="readers-list"><li class="muted">无</li></ul>
+      </div>
+    </div>
+  </section>
+
+  <section class="card steps">
+    <div class="cardhead"><h2>各步实测状态</h2><span class="hint">回看每一步记录的快照</span></div>
+    <div id="steps" class="step-list"></div>
+  </section>
+</main>
+
+<footer>
+  <span>样例：<code>sample/report_writer</code>（Linux ELF）· 辅助进程：<code>sample/fd_helper</code> · 状态全部来自 /proc 实测</span>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
